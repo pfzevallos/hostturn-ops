@@ -9,59 +9,12 @@ const sms = require("./sms");
 const auto = require("./automation");
 const closeout = require("./closeout");
 
-const crypto = require("crypto");
 const app = express();
 app.use(cors());
-
-// --- Ops Dashboard Auth ---
-const opsSessions = {};
-const OPS_PASSWORD = process.env.OPS_PASSWORD || process.env.ADMIN_KEY || "hostturn2024";
-
-function isOpsAuthenticated(req) {
-  const auth = req.headers.authorization;
-  if (auth && auth.startsWith("Bearer ops_")) {
-    const token = auth.slice(7);
-    const session = opsSessions[token];
-    if (session) {
-      if (Date.now() - session.created > 24 * 60 * 60 * 1000) {
-        delete opsSessions[token];
-        return false;
-      }
-      return true;
-    }
-  }
-  return false;
-}
-
-// Ops login endpoint (before body parsers so it works with json)
-app.post("/api/ops/login", express.json(), (req, res) => {
-  const { password } = req.body;
-  if (password !== OPS_PASSWORD) {
-    return res.status(401).json({ error: "Invalid password" });
-  }
-  const token = "ops_" + crypto.randomBytes(32).toString("hex");
-  opsSessions[token] = { created: Date.now() };
-  res.json({ ok: true, token });
-});
-
-// Protect Ops API routes (but NOT /api/tl/*, /webhook/*, or static TrippyLeads files)
-app.use("/api", (req, res, next) => {
-  // Allow TrippyLeads routes through (they have their own auth)
-  if (req.path.startsWith("/tl/")) return next();
-  // Allow ops login
-  if (req.path === "/ops/login") return next();
-  // Everything else requires ops auth
-  if (!isOpsAuthenticated(req)) {
-    return res.status(401).json({ error: "Ops login required" });
-  }
-  next();
-});
-
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Serve static files - trippyleads.html and sms-consent.html are public,
-// index.html has its own client-side login gate
+// Serve dashboard
 app.use(express.static(path.join(__dirname, "public")));
 
 
@@ -98,7 +51,7 @@ app.get("/api/jobs", (req, res) => {
   const db = getDb();
   const date = req.query.date || getEasternDate(0);
   const jobs = db.prepare("SELECT * FROM jobs WHERE date = ? ORDER BY expected_arrival").all(date);
-  // Attach steps
+  // Attach steps and property tags
   for (const job of jobs) {
     job.steps = {};
     const steps = db.prepare("SELECT step_key, status, sent_at FROM job_steps WHERE job_id = ?").all(job.id);
@@ -516,10 +469,10 @@ app.post("/api/properties/set-tags", (req, res) => {
   const db = getDb();
   const tags = req.body.tags; // { "keyword": "TAG1,TAG2", ... }
   if (!tags) return res.status(400).json({ error: "tags object required" });
-  
+
   const props = db.prepare("SELECT * FROM properties").all();
   let updated = 0;
-  
+
   for (const [keyword, tagValue] of Object.entries(tags)) {
     const kw = keyword.toLowerCase();
     for (const p of props) {
@@ -533,72 +486,8 @@ app.post("/api/properties/set-tags", (req, res) => {
       }
     }
   }
-  
+
   res.json({ updated, total_properties: props.length });
-});
-
-// Remove specific tags from properties by keyword matching
-app.post("/api/properties/remove-tags", (req, res) => {
-  const db = getDb();
-  const removals = req.body.removals; // { "keyword": "TAG1,TAG2", ... }
-  if (!removals) return res.status(400).json({ error: "removals object required" });
-  
-  const props = db.prepare("SELECT * FROM properties").all();
-  let updated = 0;
-  
-  for (const [keyword, tagsToRemove] of Object.entries(removals)) {
-    const kw = keyword.toLowerCase();
-    const removeSet = tagsToRemove.split(',').map(t => t.trim().toUpperCase());
-    for (const p of props) {
-      if (p.name && p.name.toLowerCase().includes(kw)) {
-        const existing = (p.tags || '').split(',').map(t => t.trim()).filter(Boolean);
-        const filtered = existing.filter(t => !removeSet.includes(t.toUpperCase()));
-        db.prepare("UPDATE properties SET tags = ? WHERE id = ?").run(filtered.join(','), p.id);
-        updated++;
-      }
-    }
-  }
-  
-  res.json({ updated, total_properties: props.length });
-});
-
-// --- Property Notes (timestamped) ---
-app.get("/api/properties/:id/notes", (req, res) => {
-  const db = getDb();
-  const notes = db.prepare("SELECT * FROM property_notes WHERE property_id = ? ORDER BY created_at DESC").all(req.params.id);
-  res.json(notes);
-});
-
-app.post("/api/properties/:id/notes", (req, res) => {
-  const db = getDb();
-  const { note } = req.body;
-  if (!note || !note.trim()) return res.status(400).json({ error: "Note text required" });
-  const result = db.prepare("INSERT INTO property_notes (property_id, note) VALUES (?, ?)").run(req.params.id, note.trim());
-  const inserted = db.prepare("SELECT * FROM property_notes WHERE id = ?").get(result.lastInsertRowid);
-  res.json({ ok: true, note: inserted });
-});
-
-app.delete("/api/properties/:id/notes/:noteId", (req, res) => {
-  const db = getDb();
-  db.prepare("DELETE FROM property_notes WHERE id = ? AND property_id = ?").run(req.params.noteId, req.params.id);
-  res.json({ ok: true });
-});
-
-app.get("/api/properties/notes-counts", (req, res) => {
-  const db = getDb();
-  const counts = db.prepare("SELECT property_id, COUNT(*) as count FROM property_notes GROUP BY property_id").all();
-  const allNotes = db.prepare("SELECT property_id, note, created_at FROM property_notes ORDER BY created_at DESC").all();
-  const map = {};
-  for (const c of counts) {
-    map[c.property_id] = {
-      count: c.count,
-      previews: allNotes.filter(n => n.property_id === c.property_id).slice(0, 5).map(n => ({
-        note: n.note,
-        created_at: n.created_at
-      }))
-    };
-  }
-  res.json(map);
 });
 
 app.post("/api/sync/tasks", async (req, res) => {
@@ -712,6 +601,142 @@ app.post("/api/send-schedule", async (req, res) => {
     }
     
     res.json({ sent: results.filter(r => r.status === "sent").length, total: results.length, results });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// --- Preview schedule messages (for mobile tap-to-send) ---
+app.post("/api/schedule-preview", async (req, res) => {
+  try {
+    const db = getDb();
+    const date = req.body.date;
+    if (!date) return res.status(400).json({ error: "date required" });
+
+    const jobs = db.prepare("SELECT * FROM jobs WHERE date = ? ORDER BY cleaner_name, expected_arrival").all(date);
+    if (!jobs.length) return res.json({ messages: [], error: "No jobs for " + date });
+
+    // Group by cleaner
+    const byClean = {};
+    for (const j of jobs) {
+      const name = j.cleaner_name || "Unassigned";
+      if (name === "Unassigned") continue;
+      if (!byClean[name]) byClean[name] = [];
+      byClean[name].push(j);
+    }
+
+    const contacts = db.prepare("SELECT * FROM contacts WHERE role = 'cleaner'").all();
+    const messages = [];
+
+    for (const [cleanerName, cleanerJobs] of Object.entries(byClean)) {
+      let contact = contacts.find(c => c.name === cleanerName);
+      if (!contact) contact = contacts.find(c => cleanerName.includes(c.name) || c.name.includes(cleanerName));
+
+      if (!contact || !contact.phone) {
+        messages.push({ cleaner: cleanerName, status: "no_phone", error: "No phone number found", jobIds: cleanerJobs.map(j => j.id) });
+        continue;
+      }
+
+      const isSpanish = contact.lang === "es";
+      const dateStr = new Date(date + "T12:00:00").toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" });
+
+      const nicknames = { "Byron Ramos": "David", "Magiber Duche": "Magiber", "Carlos Beb xol's Company": "Carlos", "Ines Machala's Company": "Ines" };
+      const firstName = nicknames[cleanerName] || cleanerName.split(" ")[0];
+
+      const hour = new Date().getHours();
+      let greetEn, greetEs;
+      if (hour < 12) { greetEn = "Good morning"; greetEs = "Buenos días"; }
+      else if (hour < 18) { greetEn = "Good afternoon"; greetEs = "Buenas tardes"; }
+      else { greetEn = "Good evening"; greetEs = "Buenas noches"; }
+
+      let msg;
+      if (isSpanish) {
+        const dateStrEs = new Date(date + "T12:00:00").toLocaleDateString("es", { weekday: "long", month: "short", day: "numeric" });
+        msg = `${greetEs} ${firstName}! Tu horario de HostTurn para ${dateStrEs}:\n\n`;
+        cleanerJobs.forEach((j, i) => { msg += `${i + 1}. ${j.property_name}\n`; });
+        msg += `\nTotal: ${cleanerJobs.length} trabajo(s). Confirma con SI. Gracias!`;
+      } else {
+        msg = `${greetEn} ${firstName}! Here's your HostTurn schedule for ${dateStr}:\n\n`;
+        cleanerJobs.forEach((j, i) => { msg += `${i + 1}. ${j.property_name}\n`; });
+        msg += `\nTotal: ${cleanerJobs.length} job(s). Reply YES to confirm. Thanks!`;
+      }
+
+      // Build list of recipients (primary + secondary)
+      const recipients = [{ name: firstName, phone: contact.phone, isPrimary: true }];
+      const SECONDARY_CONTACTS = { "carlos beb": { name: "Ines", phone: "+18454077055" } };
+      const cleanerLower = cleanerName.toLowerCase().replace(/\s+/g, ' ').trim();
+      for (const [key, sec] of Object.entries(SECONDARY_CONTACTS)) {
+        if (cleanerLower.includes(key)) {
+          recipients.push({ name: sec.name, phone: sec.phone, isPrimary: false });
+        }
+      }
+
+      const alreadySent = cleanerJobs.every(j => j.schedule_sent_at);
+
+      messages.push({
+        cleaner: cleanerName,
+        firstName,
+        phone: contact.phone,
+        lang: contact.lang || "en",
+        message: msg,
+        recipients,
+        jobIds: cleanerJobs.map(j => j.id),
+        jobCount: cleanerJobs.length,
+        properties: cleanerJobs.map(j => j.property_name),
+        alreadySent,
+        status: "ready"
+      });
+    }
+
+    // Also include a summary message for Lizzy
+    if (messages.length > 0) {
+      const lizzyContact = contacts.find(c => c.name && c.name.toLowerCase().includes("lizzy"));
+      const lizzyPhone = lizzyContact?.phone || "";
+      const dateStr = new Date(date + "T12:00:00").toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" });
+      let lizzyMsg = `HostTurn Schedule for ${dateStr}:\n\n`;
+      for (const m of messages) {
+        if (m.status === "ready") {
+          lizzyMsg += `${m.firstName}: ${m.properties.join(", ")}\n`;
+        }
+      }
+      lizzyMsg += `\nTotal: ${messages.reduce((s, m) => s + (m.jobCount || 0), 0)} jobs across ${messages.filter(m => m.status === "ready").length} cleaners.`;
+
+      messages.push({
+        cleaner: "Lizzy (Summary)",
+        firstName: "Lizzy",
+        phone: lizzyPhone,
+        lang: "en",
+        message: lizzyMsg,
+        recipients: [{ name: "Lizzy", phone: lizzyPhone, isPrimary: true }],
+        jobIds: [],
+        jobCount: 0,
+        properties: [],
+        alreadySent: false,
+        status: lizzyPhone ? "ready" : "no_phone",
+        isSummary: true
+      });
+    }
+
+    res.json({ date, messages, totalJobs: jobs.length });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// --- Mark schedule as sent (after user sends via phone) ---
+app.post("/api/schedule-mark-sent", (req, res) => {
+  try {
+    const db = getDb();
+    const jobIds = req.body.job_ids;
+    if (!jobIds || !jobIds.length) return res.status(400).json({ error: "job_ids required" });
+
+    const stmt = db.prepare("UPDATE jobs SET schedule_sent_at = datetime('now') WHERE id = ?");
+    let updated = 0;
+    for (const id of jobIds) {
+      const result = stmt.run(id);
+      if (result.changes) updated++;
+    }
+
+    db.prepare("INSERT INTO auto_log (event, job_id, detail) VALUES (?, ?, ?)")
+      .run("schedule_sent_manual", jobIds[0], `Manually sent schedule for ${jobIds.length} job(s) via phone`);
+
+    res.json({ ok: true, updated });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -921,6 +946,16 @@ app.post("/api/send-closeout-email", async (req, res) => {
       photosSection = `<p><strong>Completion Photos & Report:</strong><br><a href="${reportUrl}" style="color:#22c55e;font-weight:bold;">View Cleaning Report & Photos in Breezeway</a></p>`;
     }
     
+    // ACH info — included only when owner contact has ach_enabled = 1
+    const achHtml = owner.ach_enabled ? `
+          <p>
+            <strong>ACH / Direct Deposit:</strong><br>
+            HostTurn LLC<br>
+            Account #: 2919696379<br>
+            Routing #: 071000013
+          </p>` : "";
+    const achText = owner.ach_enabled ? `\nACH / Direct Deposit:\nHostTurn LLC\nAccount #: 2919696379\nRouting #: 071000013\n` : "";
+
     let paymentHtml = "";
     let paymentText = "";
     if (rate > 0) {
@@ -930,23 +965,25 @@ app.post("/api/send-closeout-email", async (req, res) => {
           <hr style="border:none;border-top:1px solid #ddd;margin:20px 0;">
           <p><strong>Payment Options:</strong></p>
           <p><a href="${stripeLink}" style="display:inline-block;background:#635bff;color:#fff;padding:10px 24px;border-radius:6px;text-decoration:none;font-weight:bold;">Stripe Payment Link</a></p>
+          ${achHtml}
           <p>
             <strong>Zelle:</strong> pedro@hostturn.com<br>
             <strong>Venmo:</strong> @Pedro-Zevallos
           </p>
           <p>Please remit payment at your earliest opportunity.</p>`;
-        paymentText = `\nCleaning Fee: $${rate.toFixed(2)}\n\nPayment Options:\nStripe Payment Link: ${stripeLink}\nZelle: pedro@hostturn.com\nVenmo: @Pedro-Zevallos\n\nPlease remit payment at your earliest opportunity.`;
+        paymentText = `\nCleaning Fee: $${rate.toFixed(2)}\n\nPayment Options:\nStripe Payment Link: ${stripeLink}${achText}\nZelle: pedro@hostturn.com\nVenmo: @Pedro-Zevallos\n\nPlease remit payment at your earliest opportunity.`;
       } else {
         paymentHtml = `
           <p><strong>Cleaning Fee: $${rate.toFixed(2)}</strong></p>
           <hr style="border:none;border-top:1px solid #ddd;margin:20px 0;">
           <p><strong>Payment Options:</strong></p>
+          ${achHtml}
           <p>
             <strong>Zelle:</strong> pedro@hostturn.com<br>
             <strong>Venmo:</strong> @Pedro-Zevallos
           </p>
           <p>Please remit payment at your earliest opportunity.</p>`;
-        paymentText = `\nCleaning Fee: $${rate.toFixed(2)}\n\nPayment Options:\nZelle: pedro@hostturn.com\nVenmo: @Pedro-Zevallos\n\nPlease remit payment at your earliest opportunity.`;
+        paymentText = `\nCleaning Fee: $${rate.toFixed(2)}\n\nPayment Options:${achText}\nZelle: pedro@hostturn.com\nVenmo: @Pedro-Zevallos\n\nPlease remit payment at your earliest opportunity.`;
       }
     }
     
@@ -1175,10 +1212,12 @@ cron.schedule("*/30 * * * *", async () => {
   } catch (e) { console.error("[CRON] Regular sync error:", e.message); }
 });
 
-// 6:00 AM: Full sync - yesterday, today, tomorrow, day after
+// 6:00 AM: Full sync - sync properties first, then yesterday through day after
 cron.schedule("0 6 * * *", async () => {
   try {
-    console.log("[CRON] Morning full sync");
+    console.log("[CRON] Morning full sync (with property refresh)");
+    await bw.syncProperties();
+    await new Promise(r => setTimeout(r, 1000));
     await bw.syncTasksForDate(getEasternDate(-1));
     await bw.syncTasksForDate(getEasternDate(0));
     await bw.syncTasksForDate(getEasternDate(1));
@@ -1203,6 +1242,25 @@ cron.schedule("0 18 * * *", async () => {
     await bw.syncTasksForDate(getEasternDate(1));
     await bw.syncTasksForDate(getEasternDate(2));
   } catch (e) { console.error("[CRON] Evening sync error:", e.message); }
+});
+
+// 3:00 AM: Weekly catch-up sync — go back 7 days to catch anything missed
+// This is the safety net: if a property's sync failed on a given day, this picks it up
+cron.schedule("0 3 * * *", async () => {
+  try {
+    console.log("[CRON] 🔄 Catch-up sync: syncing properties + last 7 days of tasks");
+    // Re-sync properties first (picks up any newly added or reactivated properties)
+    await bw.syncProperties();
+    await new Promise(r => setTimeout(r, 2000));
+    // Sync each of the last 7 days
+    for (let i = -7; i <= 2; i++) {
+      const date = getEasternDate(i);
+      console.log(`[CRON] Catch-up sync: ${date}`);
+      await bw.syncTasksForDate(date);
+      await new Promise(r => setTimeout(r, 1500)); // Rate limit between days
+    }
+    console.log("[CRON] ✅ Catch-up sync complete");
+  } catch (e) { console.error("[CRON] Catch-up sync error:", e.message); }
 });
 
 // ═══════════════════════════════════════════════════════
@@ -1288,527 +1346,6 @@ app.delete("/api/prospects/:id", (req, res) => {
   const db = getDb();
   db.prepare("DELETE FROM prospects WHERE id = ?").run(req.params.id);
   res.json({ ok: true });
-});
-
-// ═══════════════════════════════════════════════════════
-// TRIPPYLEADS API ROUTES
-// ═══════════════════════════════════════════════════════
-
-// Simple password hashing (bcrypt-like but no extra dep)
-function hashPassword(pw) {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const hash = crypto.scryptSync(pw, salt, 64).toString("hex");
-  return salt + ":" + hash;
-}
-function verifyPassword(pw, stored) {
-  const [salt, hash] = stored.split(":");
-  const test = crypto.scryptSync(pw, salt, 64).toString("hex");
-  return test === hash;
-}
-
-// Simple session tokens (in-memory for now)
-const pmSessions = {};
-function createPmSession(pmId) {
-  const token = crypto.randomBytes(32).toString("hex");
-  pmSessions[token] = { pmId, created: Date.now() };
-  return token;
-}
-function getPmFromToken(req) {
-  const auth = req.headers.authorization;
-  if (!auth || !auth.startsWith("Bearer ")) return null;
-  const token = auth.slice(7);
-  const session = pmSessions[token];
-  if (!session) return null;
-  // 24hr expiry
-  if (Date.now() - session.created > 24 * 60 * 60 * 1000) {
-    delete pmSessions[token];
-    return null;
-  }
-  return session.pmId;
-}
-
-// Admin session tokens (in-memory)
-const adminSessions = {};
-
-// Admin auth middleware - checks session token OR x-admin-key header
-function isAdmin(req) {
-  // Check admin session token first (from login flow)
-  const auth = req.headers.authorization;
-  if (auth && auth.startsWith("Bearer ")) {
-    const token = auth.slice(7);
-    const session = adminSessions[token];
-    if (session) {
-      // 24hr expiry
-      if (Date.now() - session.created > 24 * 60 * 60 * 1000) {
-        delete adminSessions[token];
-        return false;
-      }
-      return true;
-    }
-  }
-  // Fallback: x-admin-key header (for API/server-to-server use)
-  const key = req.headers["x-admin-key"] || req.query.admin_key;
-  return key === (process.env.ADMIN_KEY || "hostturn2024");
-}
-
-// Admin login endpoint
-app.post("/api/tl/admin/login", (req, res) => {
-  const { password } = req.body;
-  const adminKey = process.env.ADMIN_KEY || "hostturn2024";
-  if (password !== adminKey) {
-    return res.status(401).json({ error: "Invalid password" });
-  }
-  const token = "adm_" + crypto.randomBytes(32).toString("hex");
-  adminSessions[token] = { created: Date.now() };
-  res.json({ ok: true, token });
-});
-
-// --- Admin: Manage Leads ---
-app.get("/api/tl/admin/leads", (req, res) => {
-  if (!isAdmin(req)) return res.status(401).json({ error: "Unauthorized" });
-  const db = getDb();
-  const leads = db.prepare(`
-    SELECT l.*,
-      p.company_name as buyer_company, p.contact_name as buyer_name
-    FROM tl_leads l
-    LEFT JOIN tl_property_managers p ON l.purchased_by = p.id
-    ORDER BY l.created_at DESC
-  `).all();
-  res.json(leads);
-});
-
-app.post("/api/tl/admin/leads", (req, res) => {
-  if (!isAdmin(req)) return res.status(401).json({ error: "Unauthorized" });
-  const db = getDb();
-  const { owner_name, owner_email, owner_phone, property_address, city, state, zip, bedrooms, bathrooms, property_type, listing_url, display_name, description, notes, warm_intro } = req.body;
-
-  // Flat price for all leads
-  const price = 250;
-  const beds = parseInt(bedrooms) || 1;
-
-  const addon_agreement = req.body.addon_agreement ? 1 : 0;
-  const has_pm = req.body.has_pm ? 1 : 0;
-  const current_pm = req.body.current_pm || '';
-  const result = db.prepare(`
-    INSERT INTO tl_leads (owner_name, owner_email, owner_phone, property_address, city, state, zip, bedrooms, bathrooms, property_type, listing_url, display_name, description, notes, warm_intro, price, addon_agreement, has_pm, current_pm)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(owner_name || '', owner_email || '', owner_phone || '', property_address || '', city || '', state || '', zip || '', beds, parseFloat(bathrooms) || 1, property_type || 'entire_home', listing_url || '', display_name || '', description || '', notes || '', warm_intro ? 1 : 0, price, addon_agreement, has_pm, current_pm);
-
-  res.json({ ok: true, id: result.lastInsertRowid, price });
-});
-
-app.post("/api/tl/admin/leads/:id", (req, res) => {
-  if (!isAdmin(req)) return res.status(401).json({ error: "Unauthorized" });
-  const db = getDb();
-  const { owner_name, owner_email, owner_phone, property_address, city, state, zip, bedrooms, bathrooms, property_type, listing_url, display_name, description, notes, warm_intro, addon_agreement, has_pm, current_pm } = req.body;
-
-  // Flat price for all leads
-  const beds = parseInt(bedrooms) || 1;
-  const finalPrice = 250;
-
-  db.prepare(`
-    UPDATE tl_leads SET owner_name=?, owner_email=?, owner_phone=?, property_address=?, city=?, state=?, zip=?, bedrooms=?, bathrooms=?, property_type=?, listing_url=?, display_name=?, description=?, notes=?, warm_intro=?, price=?, addon_agreement=?, has_pm=?, current_pm=?, updated_at=datetime('now')
-    WHERE id=?
-  `).run(owner_name, owner_email, owner_phone, property_address, city, state, zip, beds, parseFloat(bathrooms) || 1, property_type, listing_url, display_name || '', description || '', notes, warm_intro ? 1 : 0, finalPrice, addon_agreement ? 1 : 0, has_pm ? 1 : 0, current_pm || '', req.params.id);
-
-  res.json({ ok: true });
-});
-
-app.delete("/api/tl/admin/leads/:id", (req, res) => {
-  if (!isAdmin(req)) return res.status(401).json({ error: "Unauthorized" });
-  const db = getDb();
-  const lead = db.prepare("SELECT status FROM tl_leads WHERE id=?").get(req.params.id);
-  if (lead && lead.status === "sold") return res.status(400).json({ error: "Cannot delete a sold lead" });
-  db.prepare("DELETE FROM tl_cart WHERE lead_id=?").run(req.params.id);
-  db.prepare("DELETE FROM tl_leads WHERE id=?").run(req.params.id);
-  res.json({ ok: true });
-});
-
-// --- Admin: Manage Property Managers ---
-app.get("/api/tl/admin/pms", (req, res) => {
-  if (!isAdmin(req)) return res.status(401).json({ error: "Unauthorized" });
-  const db = getDb();
-  const pms = db.prepare("SELECT id, company_name, contact_name, email, phone, is_active, subscription_status, created_at FROM tl_property_managers ORDER BY created_at DESC").all();
-  res.json(pms);
-});
-
-app.post("/api/tl/admin/pms", (req, res) => {
-  if (!isAdmin(req)) return res.status(401).json({ error: "Unauthorized" });
-  const db = getDb();
-  const { company_name, contact_name, email, phone, password } = req.body;
-  if (!email || !password) return res.status(400).json({ error: "Email and password required" });
-
-  const existing = db.prepare("SELECT id FROM tl_property_managers WHERE email=?").get(email);
-  if (existing) return res.status(400).json({ error: "Email already registered" });
-
-  const hashed = hashPassword(password);
-  const result = db.prepare(`
-    INSERT INTO tl_property_managers (company_name, contact_name, email, phone, password_hash)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(company_name || '', contact_name || '', email, phone || '', hashed);
-
-  res.json({ ok: true, id: result.lastInsertRowid });
-});
-
-app.post("/api/tl/admin/pms/:id/toggle", (req, res) => {
-  if (!isAdmin(req)) return res.status(401).json({ error: "Unauthorized" });
-  const db = getDb();
-  const pm = db.prepare("SELECT is_active FROM tl_property_managers WHERE id=?").get(req.params.id);
-  if (!pm) return res.status(404).json({ error: "Not found" });
-  db.prepare("UPDATE tl_property_managers SET is_active=?, updated_at=datetime('now') WHERE id=?").run(pm.is_active ? 0 : 1, req.params.id);
-  res.json({ ok: true, is_active: !pm.is_active });
-});
-
-// --- Admin: View Purchases ---
-app.get("/api/tl/admin/purchases", (req, res) => {
-  if (!isAdmin(req)) return res.status(401).json({ error: "Unauthorized" });
-  const db = getDb();
-  const purchases = db.prepare(`
-    SELECT pu.*, l.owner_name, l.property_address, l.city, l.state, l.bedrooms, l.addon_agreement,
-      pm.company_name, pm.contact_name, pm.email as pm_email
-    FROM tl_purchases pu
-    JOIN tl_leads l ON pu.lead_id = l.id
-    JOIN tl_property_managers pm ON pu.pm_id = pm.id
-    ORDER BY pu.purchased_at DESC
-  `).all();
-  res.json(purchases);
-});
-
-// --- PM Auth ---
-app.post("/api/tl/pm/login", (req, res) => {
-  const db = getDb();
-  const { email, password } = req.body;
-  if (!email || !password) return res.status(400).json({ error: "Email and password required" });
-
-  const pm = db.prepare("SELECT * FROM tl_property_managers WHERE email=?").get(email);
-  if (!pm) return res.status(401).json({ error: "Invalid credentials" });
-  if (!pm.is_active) return res.status(403).json({ error: "Account is inactive. Contact HostTurn." });
-  if (!verifyPassword(password, pm.password_hash)) return res.status(401).json({ error: "Invalid credentials" });
-
-  const token = createPmSession(pm.id);
-  res.json({ ok: true, token, pm: { id: pm.id, company_name: pm.company_name, contact_name: pm.contact_name, email: pm.email } });
-});
-
-app.get("/api/tl/pm/me", (req, res) => {
-  const pmId = getPmFromToken(req);
-  if (!pmId) return res.status(401).json({ error: "Not authenticated" });
-  const db = getDb();
-  const pm = db.prepare("SELECT id, company_name, contact_name, email, phone, warm_intro_template FROM tl_property_managers WHERE id=?").get(pmId);
-  if (!pm) return res.status(404).json({ error: "Not found" });
-  res.json(pm);
-});
-
-// --- PM: Browse Leads (partial info) ---
-app.get("/api/tl/pm/leads", (req, res) => {
-  const pmId = getPmFromToken(req);
-  if (!pmId) return res.status(401).json({ error: "Not authenticated" });
-  const db = getDb();
-
-  const leads = db.prepare(`
-    SELECT id, city, state, bedrooms, bathrooms, property_type, warm_intro, price, status, created_at,
-      display_name, description, addon_agreement, has_pm
-    FROM tl_leads
-    ORDER BY created_at DESC
-  `).all();
-
-  // Mark which ones are in this PM's cart
-  const cartItems = db.prepare("SELECT lead_id FROM tl_cart WHERE pm_id=?").all(pmId);
-  const cartSet = new Set(cartItems.map(c => c.lead_id));
-
-  leads.forEach(l => {
-    l.in_cart = cartSet.has(l.id);
-  });
-
-  res.json(leads);
-});
-
-// --- PM: Cart ---
-app.get("/api/tl/pm/cart", (req, res) => {
-  const pmId = getPmFromToken(req);
-  if (!pmId) return res.status(401).json({ error: "Not authenticated" });
-  const db = getDb();
-
-  const items = db.prepare(`
-    SELECT c.id as cart_id, c.lead_id, c.added_at,
-      l.city, l.state, l.bedrooms, l.bathrooms, l.property_type, l.warm_intro, l.price, l.status,
-      l.display_name, l.description
-    FROM tl_cart c
-    JOIN tl_leads l ON c.lead_id = l.id
-    WHERE c.pm_id = ?
-    ORDER BY c.added_at DESC
-  `).all(pmId);
-
-  res.json(items);
-});
-
-app.post("/api/tl/pm/cart/add", (req, res) => {
-  const pmId = getPmFromToken(req);
-  if (!pmId) return res.status(401).json({ error: "Not authenticated" });
-  const db = getDb();
-  const { lead_id } = req.body;
-
-  const lead = db.prepare("SELECT status FROM tl_leads WHERE id=?").get(lead_id);
-  if (!lead) return res.status(404).json({ error: "Lead not found" });
-  if (lead.status === "sold") return res.status(400).json({ error: "This lead has already been sold" });
-
-  try {
-    db.prepare("INSERT INTO tl_cart (pm_id, lead_id) VALUES (?, ?)").run(pmId, lead_id);
-    res.json({ ok: true });
-  } catch(e) {
-    res.status(400).json({ error: "Already in cart" });
-  }
-});
-
-app.post("/api/tl/pm/cart/remove", (req, res) => {
-  const pmId = getPmFromToken(req);
-  if (!pmId) return res.status(401).json({ error: "Not authenticated" });
-  const db = getDb();
-  db.prepare("DELETE FROM tl_cart WHERE pm_id=? AND lead_id=?").run(pmId, req.body.lead_id);
-  res.json({ ok: true });
-});
-
-// --- PM: Checkout (Stripe) ---
-app.post("/api/tl/pm/checkout", async (req, res) => {
-  const pmId = getPmFromToken(req);
-  if (!pmId) return res.status(401).json({ error: "Not authenticated" });
-  const db = getDb();
-
-  const cartItems = db.prepare(`
-    SELECT c.lead_id, l.price, l.status, l.city, l.state, l.bedrooms
-    FROM tl_cart c JOIN tl_leads l ON c.lead_id = l.id
-    WHERE c.pm_id = ?
-  `).all(pmId);
-
-  if (cartItems.length === 0) return res.status(400).json({ error: "Cart is empty" });
-
-  // Check none are sold
-  const soldItems = cartItems.filter(i => i.status === "sold");
-  if (soldItems.length > 0) {
-    // Remove sold items from cart
-    for (const si of soldItems) {
-      db.prepare("DELETE FROM tl_cart WHERE pm_id=? AND lead_id=?").run(pmId, si.lead_id);
-    }
-    return res.status(400).json({ error: "Some leads in your cart were just sold. They have been removed. Please review your cart." });
-  }
-
-  const totalAmount = cartItems.reduce((sum, i) => sum + i.price, 0);
-
-  if (!process.env.STRIPE_SECRET_KEY) {
-    // No Stripe configured - manual checkout
-    return res.json({
-      ok: true,
-      mode: "manual",
-      total: totalAmount,
-      items: cartItems.length,
-      message: "Stripe not configured. Contact HostTurn to complete purchase."
-    });
-  }
-
-  try {
-    const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
-    const pm = db.prepare("SELECT email, company_name FROM tl_property_managers WHERE id=?").get(pmId);
-
-    const lineItems = cartItems.map(item => ({
-      price_data: {
-        currency: "usd",
-        product_data: {
-          name: `STR Lead - ${item.bedrooms}BR in ${item.city}, ${item.state}`,
-          description: `Lead #${item.lead_id}`
-        },
-        unit_amount: Math.round(item.price * 100)
-      },
-      quantity: 1
-    }));
-
-    const baseUrl = process.env.BASE_URL || `http://localhost:${PORT}`;
-    const session = await stripe.checkout.sessions.create({
-      payment_method_types: ["card"],
-      line_items: lineItems,
-      mode: "payment",
-      customer_email: pm.email,
-      metadata: {
-        pm_id: String(pmId),
-        lead_ids: cartItems.map(i => i.lead_id).join(",")
-      },
-      success_url: `${baseUrl}/trippyleads.html?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${baseUrl}/trippyleads.html?checkout=cancel`
-    });
-
-    res.json({ ok: true, mode: "stripe", url: session.url, session_id: session.id });
-  } catch(e) {
-    console.error("[TL] Stripe checkout error:", e.message);
-    res.status(500).json({ error: "Payment processing error. Please try again." });
-  }
-});
-
-// --- Stripe Webhook for TrippyLeads ---
-app.post("/webhook/trippyleads-stripe", express.raw({ type: "application/json" }), async (req, res) => {
-  const db = getDb();
-
-  let event;
-  if (process.env.STRIPE_WEBHOOK_SECRET) {
-    try {
-      const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
-      event = stripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"], process.env.STRIPE_WEBHOOK_SECRET);
-    } catch(e) {
-      console.error("[TL] Webhook signature verification failed:", e.message);
-      return res.status(400).send("Webhook Error");
-    }
-  } else {
-    event = req.body;
-  }
-
-  if (event.type === "checkout.session.completed") {
-    const session = event.data.object;
-    const pmId = parseInt(session.metadata.pm_id);
-    const leadIds = session.metadata.lead_ids.split(",").map(Number);
-
-    const insertPurchase = db.prepare(`
-      INSERT INTO tl_purchases (pm_id, lead_id, amount, stripe_session_id, stripe_payment_intent)
-      VALUES (?, ?, ?, ?, ?)
-    `);
-    const updateLead = db.prepare("UPDATE tl_leads SET status='sold', purchased_by=?, purchased_at=datetime('now'), stripe_payment_id=? WHERE id=? AND status='available'");
-    const removeCart = db.prepare("DELETE FROM tl_cart WHERE lead_id=?");
-
-    const processPurchase = db.transaction(() => {
-      for (const leadId of leadIds) {
-        const lead = db.prepare("SELECT price FROM tl_leads WHERE id=?").get(leadId);
-        if (lead) {
-          updateLead.run(pmId, session.payment_intent || session.id, leadId);
-          insertPurchase.run(pmId, leadId, lead.price, session.id, session.payment_intent || '');
-          removeCart.run(leadId);
-        }
-      }
-    });
-    processPurchase();
-
-    console.log(`[TL] Purchase completed: PM ${pmId} bought leads [${leadIds.join(",")}]`);
-  }
-
-  res.json({ received: true });
-});
-
-// --- PM: Confirm purchase (for redirect back from Stripe) ---
-app.post("/api/tl/pm/confirm-purchase", async (req, res) => {
-  const pmId = getPmFromToken(req);
-  if (!pmId) return res.status(401).json({ error: "Not authenticated" });
-  const db = getDb();
-  const { session_id } = req.body;
-
-  if (!session_id || !process.env.STRIPE_SECRET_KEY) {
-    // Manual confirmation - mark cart items as sold
-    const cartItems = db.prepare("SELECT lead_id FROM tl_cart WHERE pm_id=?").all(pmId);
-    const insertPurchase = db.prepare("INSERT INTO tl_purchases (pm_id, lead_id, amount) VALUES (?, ?, ?)");
-    const updateLead = db.prepare("UPDATE tl_leads SET status='sold', purchased_by=?, purchased_at=datetime('now') WHERE id=? AND status='available'");
-
-    const process = db.transaction(() => {
-      for (const item of cartItems) {
-        const lead = db.prepare("SELECT price FROM tl_leads WHERE id=?").get(item.lead_id);
-        if (lead) {
-          updateLead.run(pmId, item.lead_id);
-          insertPurchase.run(pmId, item.lead_id, lead.price);
-        }
-      }
-      db.prepare("DELETE FROM tl_cart WHERE pm_id=?").run(pmId);
-    });
-    process();
-    return res.json({ ok: true });
-  }
-
-  // Verify Stripe session
-  try {
-    const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
-    const session = await stripe.checkout.sessions.retrieve(session_id);
-    if (session.payment_status === "paid") {
-      // Webhook should have handled it, but double-check
-      const leadIds = session.metadata.lead_ids.split(",").map(Number);
-      for (const leadId of leadIds) {
-        const lead = db.prepare("SELECT status FROM tl_leads WHERE id=?").get(leadId);
-        if (lead && lead.status === "available") {
-          db.prepare("UPDATE tl_leads SET status='sold', purchased_by=?, purchased_at=datetime('now'), stripe_payment_id=? WHERE id=?").run(pmId, session.payment_intent, leadId);
-          db.prepare("INSERT OR IGNORE INTO tl_purchases (pm_id, lead_id, amount, stripe_session_id, stripe_payment_intent) VALUES (?, ?, ?, ?, ?)").run(pmId, leadId, 0, session.id, session.payment_intent);
-        }
-      }
-      db.prepare("DELETE FROM tl_cart WHERE pm_id=?").run(pmId);
-      res.json({ ok: true });
-    } else {
-      res.status(400).json({ error: "Payment not completed" });
-    }
-  } catch(e) {
-    res.status(500).json({ error: "Could not verify payment" });
-  }
-});
-
-// --- PM: Purchased Leads (full details) ---
-app.get("/api/tl/pm/purchased", (req, res) => {
-  const pmId = getPmFromToken(req);
-  if (!pmId) return res.status(401).json({ error: "Not authenticated" });
-  const db = getDb();
-
-  const purchased = db.prepare(`
-    SELECT pu.id as purchase_id, pu.purchased_at, pu.amount, pu.warm_intro_requested, pu.warm_intro_sent, pu.warm_intro_message,
-      pu.addon_accepted, pu.addon_accepted_at,
-      l.owner_name, l.owner_email, l.owner_phone, l.property_address, l.city, l.state, l.zip,
-      l.bedrooms, l.bathrooms, l.property_type, l.listing_url, l.notes, l.warm_intro, l.addon_agreement
-    FROM tl_purchases pu
-    JOIN tl_leads l ON pu.lead_id = l.id
-    WHERE pu.pm_id = ?
-    ORDER BY pu.purchased_at DESC
-  `).all(pmId);
-
-  res.json(purchased);
-});
-
-// --- PM: Request Warm Intro ---
-app.post("/api/tl/pm/warm-intro", (req, res) => {
-  const pmId = getPmFromToken(req);
-  if (!pmId) return res.status(401).json({ error: "Not authenticated" });
-  const db = getDb();
-  const { purchase_id, message } = req.body;
-
-  const purchase = db.prepare("SELECT * FROM tl_purchases WHERE id=? AND pm_id=?").get(purchase_id, pmId);
-  if (!purchase) return res.status(404).json({ error: "Purchase not found" });
-
-  db.prepare("UPDATE tl_purchases SET warm_intro_requested=1, warm_intro_message=? WHERE id=?").run(message || '', purchase_id);
-  res.json({ ok: true });
-});
-
-// --- PM: Accept Add-On Agreement ---
-app.post("/api/tl/pm/accept-addon", (req, res) => {
-  const pmId = getPmFromToken(req);
-  if (!pmId) return res.status(401).json({ error: "Not authenticated" });
-  const db = getDb();
-  const { purchase_id } = req.body;
-
-  const purchase = db.prepare("SELECT pu.*, l.addon_agreement FROM tl_purchases pu JOIN tl_leads l ON pu.lead_id = l.id WHERE pu.id=? AND pu.pm_id=?").get(purchase_id, pmId);
-  if (!purchase) return res.status(404).json({ error: "Purchase not found" });
-  if (!purchase.addon_agreement) return res.status(400).json({ error: "This property does not have an add-on agreement" });
-  if (purchase.addon_accepted) return res.status(400).json({ error: "Add-on agreement already accepted" });
-
-  db.prepare("UPDATE tl_purchases SET addon_accepted=1, addon_accepted_at=datetime('now') WHERE id=?").run(purchase_id);
-  res.json({ ok: true });
-});
-
-// --- PM: Save warm intro template ---
-app.post("/api/tl/pm/warm-intro-template", (req, res) => {
-  const pmId = getPmFromToken(req);
-  if (!pmId) return res.status(401).json({ error: "Not authenticated" });
-  const db = getDb();
-  db.prepare("UPDATE tl_property_managers SET warm_intro_template=?, updated_at=datetime('now') WHERE id=?").run(req.body.template || '', pmId);
-  res.json({ ok: true });
-});
-
-// --- Admin: Dashboard Stats ---
-app.get("/api/tl/admin/stats", (req, res) => {
-  if (!isAdmin(req)) return res.status(401).json({ error: "Unauthorized" });
-  const db = getDb();
-  const totalLeads = db.prepare("SELECT COUNT(*) as c FROM tl_leads").get().c;
-  const availableLeads = db.prepare("SELECT COUNT(*) as c FROM tl_leads WHERE status='available'").get().c;
-  const soldLeads = db.prepare("SELECT COUNT(*) as c FROM tl_leads WHERE status='sold'").get().c;
-  const totalRevenue = db.prepare("SELECT COALESCE(SUM(amount),0) as t FROM tl_purchases").get().t;
-  const totalPMs = db.prepare("SELECT COUNT(*) as c FROM tl_property_managers").get().c;
-  const pendingIntros = db.prepare("SELECT COUNT(*) as c FROM tl_purchases WHERE warm_intro_requested=1 AND warm_intro_sent=0").get().c;
-  res.json({ totalLeads, availableLeads, soldLeads, totalRevenue, totalPMs, pendingIntros });
 });
 
 // ═══════════════════════════════════════════════════════
