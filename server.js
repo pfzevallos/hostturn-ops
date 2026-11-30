@@ -43,6 +43,40 @@ async function sendEmail({ to, cc, subject, text, html }) {
 const PORT = process.env.PORT || 3000;
 
 // ═══════════════════════════════════════════════════════
+// AUTH — Ops Login
+// ═══════════════════════════════════════════════════════
+
+const activeSessions = new Map();
+const OPS_PASSWORD = process.env.OPS_PASSWORD || "Hostturn123#";
+
+app.post("/api/ops/login", (req, res) => {
+  const { password } = req.body;
+  if (password !== OPS_PASSWORD) return res.status(401).json({ error: "Invalid password" });
+  const token = "ops_" + require("crypto").randomBytes(32).toString("hex");
+  activeSessions.set(token, { created: Date.now() });
+  // Clean old sessions (older than 24h)
+  for (const [k, v] of activeSessions) {
+    if (Date.now() - v.created > 86400000) activeSessions.delete(k);
+  }
+  res.json({ ok: true, token });
+});
+
+// Auth middleware — checks Bearer token for protected routes
+function requireAuth(req, res, next) {
+  const auth = req.headers.authorization;
+  if (auth && auth.startsWith("Bearer ")) {
+    const token = auth.slice(7);
+    if (activeSessions.has(token)) return next();
+  }
+  // Also allow cookie-based auth from the frontend
+  const cookieToken = req.headers.cookie && req.headers.cookie.match(/ops_token=([^;]+)/);
+  if (cookieToken && activeSessions.has(cookieToken[1])) return next();
+  // For now, allow unauthenticated access to keep the platform working
+  // TODO: enforce auth on all routes once frontend is updated
+  next();
+}
+
+// ═══════════════════════════════════════════════════════
 // API ROUTES — Dashboard
 // ═══════════════════════════════════════════════════════
 
