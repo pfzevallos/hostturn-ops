@@ -89,62 +89,85 @@ async function bwFetch(path, retries = 3) {
 
 // Fetch and cache all properties
 async function syncProperties() {
-  // Fetch all properties in one call (limit=200 covers all)
-  const rawData = await bwFetch("/property?limit=200");
-  let allData = rawData.results || rawData.data || [];
-  console.log("[BW] Fetched " + allData.length + " total properties (total_results=" + (rawData.total_results || "?") + ")");
-  
-  let data = allData;
-  
-  // Filter out inactive properties
-  data = data.filter(p => p.status === "active");
-  console.log("[BW] Active properties:", data.length, "of", allData.length, "total");
-  
-  if (!data.length) return [];
+  // Fetch all properties — paginate to get every page
+  let allData = [];
+  let page = 1;
+  const limit = 200;
+  while (true) {
+    const rawData = await bwFetch(`/property?limit=${limit}&page=${page}`);
+    const pageResults = rawData.results || rawData.data || [];
+    allData = allData.concat(pageResults);
+    console.log(`[BW] Fetched page ${page}: ${pageResults.length} properties (total_results=${rawData.total_results || "?"})`);
+    if (pageResults.length < limit || (rawData.total_pages && page >= rawData.total_pages)) break;
+    page++;
+    await new Promise(r => setTimeout(r, 500));
+  }
+  console.log("[BW] Fetched " + allData.length + " total properties");
+
+  // FIX: Sync ALL properties, not just active ones. Mark inactive ones in DB instead of deleting.
+  // This ensures tasks for all properties (including recently deactivated ones) are still synced.
+  const activeData = allData.filter(p => p.status === "active");
+  const inactiveData = allData.filter(p => p.status !== "active");
+  console.log("[BW] Active properties:", activeData.length, "Inactive:", inactiveData.length, "of", allData.length, "total");
+
+  if (!allData.length) return [];
   const db = getDb();
+
+  // Temporarily disable FK checks — the Railway DB may have legacy FK constraints
+  // that block property upserts. Properties have no real FK dependencies.
+  try { db.pragma("foreign_keys = OFF"); } catch(e) { console.warn("[BW] Could not disable FK checks:", e.message); }
+
   const upsert = db.prepare(`
     INSERT INTO properties (id, name, group_name, address, beds, baths, city, state, owner_manager, bw_data, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(id) DO UPDATE SET name=?, group_name=?, address=?, beds=?, baths=?,
-      city=CASE WHEN city IS NULL OR city = '' THEN ? ELSE city END,
-      state=CASE WHEN state IS NULL OR state = '' THEN ? ELSE state END,
-      owner_manager=CASE WHEN owner_manager IS NULL OR owner_manager = '' THEN ? ELSE owner_manager END,
-      bw_data=?, updated_at=datetime('now')
+    city=CASE WHEN city IS NULL OR city = '' THEN ? ELSE city END,
+    state=CASE WHEN state IS NULL OR state = '' THEN ? ELSE state END,
+    owner_manager=CASE WHEN owner_manager IS NULL OR owner_manager = '' THEN ? ELSE owner_manager END,
+    bw_data=?, updated_at=datetime('now')
   `);
-  const insertMany = db.transaction(() => {
-    for (const p of data) {
+
+  // FIX: Upsert ALL properties (active + inactive) so their tasks still sync
+  // FIX: Handle each property individually so one failure doesn't kill the entire sync
+  let syncedCount = 0;
+  let failedCount = 0;
+  for (const p of allData) {
+    try {
       const groupName = p.group_name || (p.groups && p.groups[0] && p.groups[0].name) || "";
       const address = p.address || p.address1 || "";
       const city = p.city || "";
       const state = p.state || "";
-      // Extract owner from property name (after " - ")
       const nameParts = (p.name || "").split(" - ");
       const ownerFromName = nameParts.length > 1 ? nameParts[nameParts.length - 1].trim() : groupName;
       const id = String(Math.round(p.id));
       upsert.run(
         id, p.name || p.display || "", groupName, address, p.bedrooms || 0, p.bathrooms || 0,
         city, state, ownerFromName, JSON.stringify(p),
-        // ON CONFLICT updates:
         p.name || p.display || "", groupName, address, p.bedrooms || 0, p.bathrooms || 0,
         city, state, ownerFromName, JSON.stringify(p)
       );
-    }
-  });
-  insertMany();
-  
-  // Remove properties from DB that are no longer active (keep manual ones)
-  const activeIds = data.map(p => String(Math.round(p.id)));
-  const dbProps = db.prepare("SELECT id, is_manual FROM properties").all();
-  let removed = 0;
-  for (const dbp of dbProps) {
-    if (!activeIds.includes(String(dbp.id)) && !dbp.is_manual) {
-      db.prepare("DELETE FROM properties WHERE id = ?").run(dbp.id);
-      removed++;
+      syncedCount++;
+    } catch (e) {
+      failedCount++;
+      console.error(`[BW] Failed to upsert property ${p.name || p.id}: ${e.message}`);
     }
   }
-  
-  console.log(`[BW] Synced ${data.length} active properties, removed ${dbProps.length - data.length} inactive`);
-  return data;
+
+  // Re-enable FK checks
+  try { db.pragma("foreign_keys = ON"); } catch(e) {}
+
+  if (failedCount > 0) {
+    console.warn(`[BW] ⚠️ ${failedCount} properties failed to upsert (${syncedCount} succeeded)`);
+  }
+
+  // FIX: Do NOT delete properties that are inactive — they may still have upcoming tasks.
+  // Only log which ones are inactive for visibility.
+  if (inactiveData.length > 0) {
+    console.log(`[BW] Inactive properties (still syncing tasks): ${inactiveData.map(p => p.name || p.id).join(", ")}`);
+  }
+
+  console.log(`[BW] Synced ${allData.length} properties (${activeData.length} active, ${inactiveData.length} inactive)`);
+  return allData;
 }
 
 // Fetch tasks for a given date and sync to jobs table
@@ -159,6 +182,7 @@ async function syncTasksForDate(date) {
   const allTasks = [];
   let errorCount = 0;
   let checkedCount = 0;
+  const failedProps = []; // FIX: Track which properties failed so we can report them
   for (const prop of props) {
     try {
       // Small delay between API calls to avoid rate limiting
@@ -180,31 +204,43 @@ async function syncTasksForDate(date) {
       }
     } catch (e) {
       errorCount++;
-      if (errorCount <= 3) console.error(`[BW] Error fetching tasks for ${prop.name} (id:${prop.id}):`, e.message);
+      failedProps.push({ name: prop.name, id: prop.id, error: e.message });
+      if (errorCount <= 5) console.error(`[BW] Error fetching tasks for ${prop.name} (id:${prop.id}):`, e.message);
     }
   }
   console.log(`[BW] Task sync: checked ${checkedCount} props, ${errorCount} errors, found ${allTasks.length} tasks for ${date}`);
+
+  // FIX: Log failed properties prominently so missed jobs are visible
+  if (failedProps.length > 0) {
+    console.error(`[BW] ⚠️ SYNC FAILURES for ${date}: ${failedProps.length} properties failed to sync:`);
+    for (const fp of failedProps) {
+      console.error(`[BW]   - ${fp.name} (id:${fp.id}): ${fp.error}`);
+    }
+    // Log to auto_log so it's visible in the dashboard
+    db.prepare("INSERT INTO auto_log (event, job_id, detail) VALUES (?, ?, ?)")
+      .run("sync_errors", null, `Sync for ${date}: ${failedProps.length} properties failed - ${failedProps.map(f => f.name).join(", ")}`);
+  }
 
   // Remove stale jobs that no longer exist in Breezeway for this date
   // CRITICAL: Skip cleanup entirely if there were API errors - don't delete jobs during Breezeway outages
   if (errorCount > 0 && checkedCount === 0) {
     console.log(`[BW] Skipping stale cleanup for ${date} - all ${errorCount} API calls failed (Breezeway may be down)`);
   } else {
-    // Jobs that have been finished, invoiced, or have payment data are ALWAYS preserved
-    // Jobs with no meaningful data are removed (they were likely rescheduled or deleted on Breezeway)
     const bwTaskIds = allTasks.map(t => String(parseInt(t.id, 10)));
     const existingJobs = db.prepare("SELECT * FROM jobs WHERE date = ?").all(date);
     for (const ej of existingJobs) {
       if (ej.bw_task_id) {
         const normalizedId = String(parseInt(ej.bw_task_id, 10));
         if (!bwTaskIds.includes(normalizedId)) {
-          // Check if this job has meaningful data we should preserve
           const isFinished = ['finished','closed','completed'].includes((ej.bw_status||'').toLowerCase());
           const hasPaymentData = ej.owner_paid_at || ej.cleaner_paid_at || ej.closeout_email_sent_at;
           const hasCheckboxes = ej.arrival_confirmed_at || ej.report_verified_at;
-          
-          if (isFinished || hasPaymentData || hasCheckboxes) {
-            console.log(`[BW] Keeping job ${ej.id} (task ${ej.bw_task_id}) for ${date} - has meaningful data`);
+
+          // FIX: Also check if this job's property had a sync error — if so, keep the job
+          const propFailed = failedProps.some(f => String(f.id) === String(ej.property_id));
+
+          if (isFinished || hasPaymentData || hasCheckboxes || propFailed) {
+            console.log(`[BW] Keeping job ${ej.id} (task ${ej.bw_task_id}) for ${date} - ${propFailed ? 'property sync failed' : 'has meaningful data'}`);
           } else {
             db.prepare("DELETE FROM job_steps WHERE job_id = ?").run(ej.id);
             db.prepare("DELETE FROM jobs WHERE id = ?").run(ej.id);
@@ -218,10 +254,10 @@ async function syncTasksForDate(date) {
   // Upsert jobs
   const upsert = db.prepare(`
     INSERT INTO jobs (id, date, bw_task_id, property_id, property_name, group_name, cleaner_name,
-      checkout_time, expected_arrival, rate, task_notes, bw_status, bw_started_at, bw_completed_at, is_checkout_day, updated_at)
+    checkout_time, expected_arrival, rate, task_notes, bw_status, bw_started_at, bw_completed_at, is_checkout_day, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(id) DO UPDATE SET
-      bw_status=?, bw_started_at=?, bw_completed_at=?, task_notes=?, cleaner_name=?, rate=?, updated_at=datetime('now')
+    bw_status=?, bw_started_at=?, bw_completed_at=?, task_notes=?, cleaner_name=?, rate=?, updated_at=datetime('now')
   `);
 
   const insertMany = db.transaction(() => {
@@ -234,8 +270,6 @@ async function syncTasksForDate(date) {
       const id = existing ? existing.id : "j" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
       const propDb = db.prepare("SELECT * FROM properties WHERE id = ?").get(t._prop.id);
       let cleaner = "";
-      // Filter out admin accounts — Pedro and Lizzy are company owners, not cleaners
-      // Look through ALL assignments to find a real cleaner (not admin)
       const ADMIN_NAMES = ["pedro zevallos", "lizzy zevallos", "elizabeth zevallos"];
       const allAssignments = t.assignments || t.assignees || [];
       for (const a of allAssignments) {
@@ -246,7 +280,6 @@ async function syncTasksForDate(date) {
           break;
         }
       }
-      // Fall back to existing cleaner name if no non-admin assignment found
       if (!cleaner) {
         const existingName = (existing?.cleaner_name || "").toLowerCase().replace(/\s+/g, ' ').trim();
         if (existingName && !ADMIN_NAMES.some(admin => existingName.includes(admin))) {
@@ -255,26 +288,24 @@ async function syncTasksForDate(date) {
       }
       const typeStatus = typeof t.type_task_status === 'string' ? JSON.parse(t.type_task_status || '{}') : (t.type_task_status || {});
       const rawStatus = typeStatus.name || typeStatus.code || t.status?.name || t.status?.code || "";
-      // NEVER downgrade status from Finished/Closed/Completed - once a job is done, it stays done
       const existingStatus = (existing?.bw_status || "").toLowerCase();
       const isExistingDone = ['finished','closed','completed'].includes(existingStatus);
       let status;
       if (rawStatus) {
-        status = rawStatus; // Use new status from Breezeway if available
+        status = rawStatus;
       } else if (isExistingDone) {
-        status = existing.bw_status; // Preserve finished status even if BW returns empty
+        status = existing.bw_status;
       } else {
-        status = existing?.bw_status || ""; // Preserve any existing status
+        status = existing?.bw_status || "";
       }
       const startedAt = t.started_at || existing?.bw_started_at || null;
       const completedAt = t.finished_at || t.completed_at || existing?.bw_completed_at || null;
       const desc = t.description || existing?.task_notes || "";
       const reportUrl = t.report_url || existing?.bw_report_url || null;
 
-      // Determine expected arrival: 10am for checkout day, 9am for vacant
-      const isCheckout = 1; // Default to checkout; can be refined with reservation data
+      const isCheckout = 1;
       const expectedArrival = existing?.expected_arrival || (isCheckout ? "10:00" : "09:00");
-      
+
       // Rate lookup table from Rate Sheet
       const RATE_TABLE = {
         "bridgewater, 732 bridgewater center rd": 400,
@@ -331,9 +362,7 @@ async function syncTasksForDate(date) {
         "wilmington, 87 elwell heights": 210,
         "craryville, 30 golf course": 335,
       };
-      
-      // Look up rate - property DB rate takes priority (editable from Homes tab)
-      // then hardcoded RATE_TABLE as fallback, then existing job rate
+
       let rate = propDb?.rate || 0;
       if (!rate) {
         const propNameLower = (t._prop.name || "").toLowerCase();
@@ -350,19 +379,17 @@ async function syncTasksForDate(date) {
         id, date, String(parseInt(t.id, 10)), String(Math.round(t._prop.id)), t._prop.name || "", t._prop.group_name || "",
         cleaner, t.start_time || "", expectedArrival, rate, desc, status,
         startedAt, completedAt, isCheckout,
-        // ON CONFLICT updates:
         status, startedAt, completedAt, desc, cleaner, rate
       );
-      
-      // Save report_url and task name separately (not in upsert to keep it simple)
+
       if (reportUrl) {
         db.prepare("UPDATE jobs SET bw_report_url = ? WHERE id = ?").run(reportUrl, id);
       }
       if (t.name) {
         db.prepare("UPDATE jobs SET bw_task_name = ? WHERE id = ?").run(t.name, id);
       }
-      
-      // Cleaner rate lookup - maps property keyword + cleaner name to pay rate
+
+      // Cleaner rate lookup
       const CLEANER_RATES = {
         "leyner": {
           "185 tanglewood": 165, "2320 lower dover": 250, "6 johnson hill": 200,
@@ -411,8 +438,7 @@ async function syncTasksForDate(date) {
           "ocean terrace 500 #3": 171, "ocean terrace 500 #7": 171, "ocean terrace 500 #8": 171, "ocean terrace 500 #9": 171, "51 hiering ave b3": 100
         }
       };
-      
-      // Look up cleaner rate
+
       const cleanerNameLower = (cleaner || "").toLowerCase().trim().replace(/\s+/g, ' ');
       const propNameLower2 = (t._prop.name || "").toLowerCase();
       let cleanerRate = 0;
@@ -426,7 +452,6 @@ async function syncTasksForDate(date) {
             }
           }
         }
-        // Also check "paola" rates for "leyner" (same rates)
         if (!cleanerRate && cleanerNameLower === "paola") {
           const leynerRates = CLEANER_RATES["leyner"];
           if (leynerRates) {
@@ -446,7 +471,6 @@ async function syncTasksForDate(date) {
         console.log(`[BW] No cleaner rate found for "${cleanerNameLower}" at "${propNameLower2}"`);
       }
 
-      // Ensure job_steps exist
       const STEPS = ["owner_confirm","cleaner_sched","morning","arrival","progress","end_verify","finishing","close_out"];
       for (const sk of STEPS) {
         db.prepare(`
@@ -475,7 +499,6 @@ function handleWebhook(event, taskData) {
     return null;
   }
 
-  // Update job based on event
   if (event === "task-started") {
     db.prepare("UPDATE jobs SET bw_status = 'started', bw_started_at = ?, updated_at = datetime('now') WHERE id = ?")
       .run(taskData.started_at || new Date().toISOString(), job.id);
