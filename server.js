@@ -467,6 +467,36 @@ app.get("/api/debug/bw-properties", async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Debug: check raw Breezeway tasks for a specific property
+app.get("/api/debug/bw-tasks/:propertyId", async (req, res) => {
+  try {
+    const data = await bw.bwFetch(`/task?home_id=${req.params.propertyId}`);
+    const tasks = Array.isArray(data) ? data : (data.results || data.data || data.tasks || []);
+    res.json({
+      count: tasks.length,
+      tasks: tasks.map(t => ({
+        id: t.id, name: t.name,
+        scheduled_date: t.scheduled_date || t.deadline,
+        status: t.type_task_status || t.status,
+        assignments: (t.assignments || t.assignees || []).map(a => a.name || a.full_name)
+      }))
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Debug: check which properties are in the DB, optionally filtered by name
+app.get("/api/debug/db-properties", (req, res) => {
+  const db = getDb();
+  const search = req.query.search;
+  let props;
+  if (search) {
+    props = db.prepare("SELECT id, name, group_name FROM properties WHERE LOWER(name) LIKE ?").all(`%${search.toLowerCase()}%`);
+  } else {
+    props = db.prepare("SELECT id, name, group_name FROM properties ORDER BY name").all();
+  }
+  res.json({ count: props.length, properties: props });
+});
+
 // Get property count from local DB
 app.get("/api/properties/count", (req, res) => {
   const db = getDb();
@@ -529,6 +559,22 @@ app.post("/api/sync/tasks", async (req, res) => {
     const date = req.body.date || getEasternDate(0);
     const count = await bw.syncTasksForDate(date);
     res.json({ count, date });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Force full sync: properties + tasks for today, tomorrow, and day after
+app.post("/api/sync/full", async (req, res) => {
+  try {
+    console.log("[SYNC] Manual full sync triggered");
+    const propResult = await bw.syncProperties();
+    const dates = [getEasternDate(0), getEasternDate(1), getEasternDate(2)];
+    const results = {};
+    for (const d of dates) {
+      const count = await bw.syncTasksForDate(d);
+      results[d] = count;
+      await new Promise(r => setTimeout(r, 1000));
+    }
+    res.json({ properties: propResult.length, tasks: results });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
