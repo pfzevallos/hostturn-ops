@@ -185,11 +185,17 @@ async function syncTasksForDate(date) {
   const failedProps = []; // FIX: Track which properties failed so we can report them
   for (const prop of props) {
     try {
+      // Skip properties with non-numeric IDs (manually created, not from Breezeway)
+      const numericId = Number(prop.id);
+      if (isNaN(numericId)) {
+        console.log(`[BW] Skipping non-Breezeway property: ${prop.name} (id: ${prop.id})`);
+        continue;
+      }
       // Small delay between API calls to avoid rate limiting
       if (checkedCount > 0 && checkedCount % 10 === 0) {
         await new Promise(r => setTimeout(r, 1000));
       }
-      const rawTasks = await bwFetch(`/task?home_id=${Math.round(prop.id)}`);
+      const rawTasks = await bwFetch(`/task?home_id=${Math.round(numericId)}`);
       checkedCount++;
       // Handle paginated response - tasks may be in results wrapper
       const tasks = Array.isArray(rawTasks) ? rawTasks : (rawTasks.results || rawTasks.data || rawTasks.tasks || []);
