@@ -977,6 +977,9 @@ app.post("/api/send-closeout-email", async (req, res) => {
   try {
     const db = getDb();
     const jobId = req.body.job_id;
+    const invoiceLabel = req.body.invoice_label || ""; // e.g. "Weekly Invoice"
+    const invoicePeriod = req.body.invoice_period || ""; // e.g. "Nov 30 - Dec 6"
+    const customNote = req.body.note || "";
     if (!jobId) return res.status(400).json({ error: "job_id required" });
     
     const job = db.prepare("SELECT * FROM jobs WHERE id = ?").get(jobId);
@@ -1070,12 +1073,14 @@ app.post("/api/send-closeout-email", async (req, res) => {
     const htmlBody = `
       <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;">
         <div style="background:#1a1d27;padding:20px;border-radius:8px 8px 0 0;">
-          <h2 style="color:#22c55e;margin:0;">HostTurn — Cleaning Complete ✅</h2>
+          <h2 style="color:#22c55e;margin:0;">HostTurn — ${invoiceLabel || "Cleaning Complete"} ✅</h2>
         </div>
         <div style="background:#f9f9f9;padding:24px;border-radius:0 0 8px 8px;">
+          ${invoiceLabel ? `<div style="display:inline-block;background:#22c55e;color:#fff;padding:6px 16px;border-radius:4px;font-weight:bold;font-size:14px;margin-bottom:12px;">${invoiceLabel}${invoicePeriod ? " — " + invoicePeriod : ""}</div>` : ""}
           <p>Hi ${owner.name.split(" ")[0]},</p>
           <p>Great news! <strong>${propShort}</strong> has been cleaned and is guest-ready.</p>
           <p><strong>Date:</strong> ${dateStr}</p>
+          ${customNote ? `<p><em>${customNote}</em></p>` : ""}
           ${photosSection}
           ${paymentHtml}
           <p>Thank you for the opportunity to service your home!</p>
@@ -1086,16 +1091,20 @@ app.post("/api/send-closeout-email", async (req, res) => {
         </div>
       </div>`;
     
-    const textBody = `Hi ${owner.name.split(" ")[0]},\n\nGreat news! ${propShort} has been cleaned and is guest-ready.\n\nDate: ${dateStr}\n${reportUrl ? "\nCompletion Photos & Report:\n" + reportUrl + "\n" : ""}${paymentText}\n\nThank you for the opportunity to service your home!\n\nhostturn.com`;
-    
+    const textBody = `${invoiceLabel ? invoiceLabel + (invoicePeriod ? " — " + invoicePeriod : "") + "\n\n" : ""}Hi ${owner.name.split(" ")[0]},\n\nGreat news! ${propShort} has been cleaned and is guest-ready.\n\nDate: ${dateStr}\n${customNote ? "\n" + customNote + "\n" : ""}${reportUrl ? "\nCompletion Photos & Report:\n" + reportUrl + "\n" : ""}${paymentText}\n\nThank you for the opportunity to service your home!\n\nhostturn.com`;
+
+    const emailSubject = invoiceLabel
+      ? `HostTurn — ${invoiceLabel}: ${propShort}${invoicePeriod ? " — Period: " + invoicePeriod : ""}`
+      : `HostTurn — Cleaning Complete: ${propShort} — ${dateStr}`;
+
     await sendEmail({
       to: owner.email,
       cc: ccList,
-      subject: `HostTurn — Cleaning Complete: ${propShort} — ${dateStr}`,
+      subject: emailSubject,
       text: textBody,
       html: htmlBody
     });
-    
+
     db.prepare("UPDATE jobs SET closeout_email_sent_at = datetime('now') WHERE id = ?").run(job.id);
     db.prepare("INSERT INTO auto_log (event, job_id, detail) VALUES (?, ?, ?)")
       .run("closeout_email_sent", job.id, `Sent close-out email to ${owner.name} (${owner.email}) for ${job.property_name}`);
