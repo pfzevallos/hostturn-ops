@@ -117,14 +117,17 @@ async function syncProperties() {
   // that block property upserts. Properties have no real FK dependencies.
   try { db.pragma("foreign_keys = OFF"); } catch(e) { console.warn("[BW] Could not disable FK checks:", e.message); }
 
+  // Add bw_status column if it doesn't exist (tracks active/inactive from Breezeway)
+  try { db.exec("ALTER TABLE properties ADD COLUMN bw_status TEXT DEFAULT 'active'"); } catch(e) {}
+
   const upsert = db.prepare(`
-    INSERT INTO properties (id, name, group_name, address, beds, baths, city, state, owner_manager, bw_data, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    INSERT INTO properties (id, name, group_name, address, beds, baths, city, state, owner_manager, bw_status, bw_data, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(id) DO UPDATE SET name=?, group_name=?, address=?, beds=?, baths=?,
     city=CASE WHEN city IS NULL OR city = '' THEN ? ELSE city END,
     state=CASE WHEN state IS NULL OR state = '' THEN ? ELSE state END,
     owner_manager=CASE WHEN owner_manager IS NULL OR owner_manager = '' THEN ? ELSE owner_manager END,
-    bw_data=?, updated_at=datetime('now')
+    bw_status=?, bw_data=?, updated_at=datetime('now')
   `);
 
   // FIX: Upsert ALL properties (active + inactive) so their tasks still sync
@@ -140,11 +143,12 @@ async function syncProperties() {
       const nameParts = (p.name || "").split(" - ");
       const ownerFromName = nameParts.length > 1 ? nameParts[nameParts.length - 1].trim() : groupName;
       const id = String(Math.round(p.id));
+      const bwStatus = p.status || "active";
       upsert.run(
         id, p.name || p.display || "", groupName, address, p.bedrooms || 0, p.bathrooms || 0,
-        city, state, ownerFromName, JSON.stringify(p),
+        city, state, ownerFromName, bwStatus, JSON.stringify(p),
         p.name || p.display || "", groupName, address, p.bedrooms || 0, p.bathrooms || 0,
-        city, state, ownerFromName, JSON.stringify(p)
+        city, state, ownerFromName, bwStatus, JSON.stringify(p)
       );
       syncedCount++;
     } catch (e) {
@@ -173,11 +177,13 @@ async function syncProperties() {
 // Fetch tasks for a given date and sync to jobs table
 async function syncTasksForDate(date) {
   const db = getDb();
-  let props = db.prepare("SELECT * FROM properties").all();
+  // Only sync tasks for ACTIVE properties — inactive ones should not appear on the platform
+  let props = db.prepare("SELECT * FROM properties WHERE bw_status = 'active' OR bw_status IS NULL").all();
   if (!props.length) {
     await syncProperties();
-    props = db.prepare("SELECT * FROM properties").all();
+    props = db.prepare("SELECT * FROM properties WHERE bw_status = 'active' OR bw_status IS NULL").all();
   }
+  console.log(`[BW] Syncing tasks for ${props.length} active properties`);
 
   const allTasks = [];
   let errorCount = 0;
