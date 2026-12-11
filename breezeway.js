@@ -269,7 +269,9 @@ async function syncTasksForDate(date) {
     checkout_time, expected_arrival, rate, task_notes, bw_status, bw_started_at, bw_completed_at, is_checkout_day, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(id) DO UPDATE SET
-    bw_status=?, bw_started_at=?, bw_completed_at=?, task_notes=?, cleaner_name=?, rate=?, updated_at=datetime('now')
+    bw_status=?, bw_started_at=?, bw_completed_at=?, task_notes=?, cleaner_name=?,
+    rate=CASE WHEN jobs.rate > 0 AND jobs.rate != ? THEN jobs.rate ELSE ? END,
+    updated_at=datetime('now')
   `);
 
   const insertMany = db.transaction(() => {
@@ -391,7 +393,7 @@ async function syncTasksForDate(date) {
         id, date, String(parseInt(t.id, 10)), String(Math.round(t._prop.id)), t._prop.name || "", t._prop.group_name || "",
         cleaner, t.start_time || "", expectedArrival, rate, desc, status,
         startedAt, completedAt, isCheckout,
-        status, startedAt, completedAt, desc, cleaner, rate
+        status, startedAt, completedAt, desc, cleaner, rate, rate
       );
 
       if (reportUrl) {
