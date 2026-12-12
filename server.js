@@ -374,6 +374,34 @@ app.post("/api/tracker/:jobId/cleaner-unpaid", (req, res) => {
   res.json({ ok: true });
 });
 
+// Batch mark multiple jobs as owner paid (for SCR/RC period payoffs)
+app.post("/api/tracker/batch-owner-paid", (req, res) => {
+  const db = getDb();
+  const jobIds = req.body.job_ids;
+  if (!jobIds || !Array.isArray(jobIds)) return res.status(400).json({ error: "job_ids array required" });
+  let updated = 0;
+  for (const id of jobIds) {
+    db.prepare("UPDATE jobs SET owner_paid_at = datetime('now') WHERE id = ?").run(id);
+    db.prepare("INSERT INTO auto_log (event, job_id, detail) VALUES (?, ?, ?)")
+      .run("owner_paid", id, "Owner payment marked via period batch");
+    updated++;
+  }
+  res.json({ ok: true, updated });
+});
+
+// Batch mark multiple jobs as owner unpaid
+app.post("/api/tracker/batch-owner-unpaid", (req, res) => {
+  const db = getDb();
+  const jobIds = req.body.job_ids;
+  if (!jobIds || !Array.isArray(jobIds)) return res.status(400).json({ error: "job_ids array required" });
+  let updated = 0;
+  for (const id of jobIds) {
+    db.prepare("UPDATE jobs SET owner_paid_at = NULL WHERE id = ?").run(id);
+    updated++;
+  }
+  res.json({ ok: true, updated });
+});
+
 // Toggle arrival confirmed
 app.post("/api/jobs/:jobId/arrival-confirmed", (req, res) => {
   const db = getDb();
