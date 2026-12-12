@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Red Cottage Payment Tracker — HostTurn Ops</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #0f1117; --surface: #1a1d27; --surface2: #242837;
+    --border: #2a2e3d; --text: #e4e7f0; --text2: #8b8fa3;
+    --accent: #ef4444; --accent2: #f87171; --green: #22c55e; --yellow: #eab308;
+    --blue: #3b82f6; --purple: #8b5cf6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Inter', sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; }
+
+  .header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 24px; background: var(--surface); border-bottom: 1px solid var(--border);
+  }
+  .header h1 { font-size: 18px; font-weight: 700; }
+  .header h1 span { color: var(--accent); }
+  .header a { color: var(--text2); text-decoration: none; font-size: 13px; }
+  .header a:hover { color: var(--text); }
+  .header .live { color: var(--green); font-size: 13px; }
+  .header .live::before { content: '●'; margin-right: 6px; }
+
+  .container { max-width: 1200px; margin: 0 auto; padding: 24px; }
+
+  .info-bar {
+    background: linear-gradient(135deg, #7f1d1d 0%, #991b1b 100%);
+    border-radius: 8px; padding: 12px 20px; margin-bottom: 24px;
+    font-size: 13px; color: #fecaca;
+  }
+  .info-bar strong { color: #fff; }
+
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 32px; }
+  .stat-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 20px;
+  }
+  .stat-label { font-size: 11px; font-weight: 600; letter-spacing: 0.5px; text-transform: uppercase; color: var(--text2); margin-bottom: 8px; }
+  .stat-value { font-size: 28px; font-weight: 700; color: var(--accent); }
+  .stat-sub { font-size: 12px; color: var(--text2); margin-top: 4px; }
+
+  .period {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    margin-bottom: 20px; overflow: hidden;
+  }
+  .period-header {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 16px 20px; cursor: pointer; user-select: none;
+  }
+  .period-header:hover { background: var(--surface2); }
+  .period-title { font-size: 15px; font-weight: 600; }
+  .period-sub { font-size: 12px; color: var(--text2); }
+  .period-amount { font-size: 18px; font-weight: 700; color: var(--accent); }
+  .period-badge {
+    display: inline-block; padding: 3px 10px; border-radius: 12px;
+    font-size: 11px; font-weight: 600; margin-left: 10px;
+  }
+  .badge-paid { background: rgba(34,197,94,0.15); color: var(--green); }
+  .badge-unpaid { background: rgba(234,179,8,0.15); color: var(--yellow); }
+
+  .period-body { border-top: 1px solid var(--border); }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; padding: 10px 20px; font-size: 11px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.5px; color: var(--text2); background: var(--surface2); }
+  td { padding: 12px 20px; font-size: 14px; border-top: 1px solid var(--border); }
+  td.property { font-weight: 600; }
+  td.rate { font-family: 'JetBrains Mono', monospace; font-weight: 600; text-align: right; }
+  td.cleaner { color: var(--text2); }
+
+  .period-footer {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 12px 20px; background: var(--surface2); border-top: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .period-footer .total { color: var(--accent); font-weight: 700; font-size: 15px; }
+  .period-footer .meta { color: var(--text2); }
+
+  .btn-paid {
+    display: inline-block; padding: 6px 16px; border-radius: 6px;
+    font-size: 12px; font-weight: 600; cursor: pointer; border: none;
+    transition: all 0.2s;
+  }
+  .btn-mark-paid { background: var(--green); color: #fff; }
+  .btn-mark-paid:hover { background: #16a34a; }
+  .btn-mark-unpaid { background: rgba(234,179,8,0.15); color: var(--yellow); border: 1px solid var(--yellow); }
+  .btn-mark-unpaid:hover { background: rgba(234,179,8,0.25); }
+
+  .empty { text-align: center; padding: 60px 20px; color: var(--text2); }
+  .toggle::before { content: '▼'; margin-right: 4px; font-size: 10px; }
+
+  @media (max-width: 768px) {
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    .container { padding: 16px; }
+  }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <h1>🏠 <span>Red Cottage</span> Payment Tracker</h1>
+  <a href="/">← Back to Dashboard</a>
+  <span class="live">Live from Breezeway</span>
+</div>
+
+<div class="container">
+  <div class="info-bar">
+    <strong>Pay Schedule:</strong> Red Cottage pay periods run Monday–Sunday. Invoice sent each Monday for the prior Mon–Sun period.
+  </div>
+
+  <div class="stats">
+    <div class="stat-card">
+      <div class="stat-label">Total Revenue</div>
+      <div class="stat-value" id="totalRevenue">$0</div>
+      <div class="stat-sub" id="totalCleans">0 completed cleans</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Pay Periods</div>
+      <div class="stat-value" id="totalPeriods">0</div>
+      <div class="stat-sub">Mon–Sun cycles</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">RC Properties</div>
+      <div class="stat-value" id="totalProps">0</div>
+      <div class="stat-sub">Unique properties cleaned</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Avg Per Period</div>
+      <div class="stat-value" id="avgPeriod">$0</div>
+      <div class="stat-sub">Per pay cycle</div>
+    </div>
+  </div>
+
+  <div id="periods"></div>
+</div>
+
+<script>
+async function markPeriodPaid(jobIds, btn) {
+  btn.disabled = true;
+  btn.textContent = 'Saving...';
+  await fetch('/api/tracker/batch-owner-paid', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ job_ids: jobIds })
+  });
+  location.reload();
+}
+
+async function markPeriodUnpaid(jobIds, btn) {
+  btn.disabled = true;
+  btn.textContent = 'Saving...';
+  await fetch('/api/tracker/batch-owner-unpaid', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ job_ids: jobIds })
+  });
+  location.reload();
+}
+
+(async function() {
+  var data = await fetch('/api/payment-tracker?start=2026-10-01').then(function(r) { return r.json(); });
+
+  var rcJobs = data.jobs.filter(function(j) {
+    var isRC = (j.group_name || '').toLowerCase().indexOf('red cottage') >= 0;
+    var hasTag = (j.tags || '').indexOf('RC') >= 0;
+    return isRC || hasTag;
+  });
+
+  if (!rcJobs.length) {
+    document.getElementById('periods').innerHTML = '<div class="empty">No Red Cottage jobs found yet.</div>';
+    return;
+  }
+
+  function getPayPeriodMonday(dateStr) {
+    var d = new Date(dateStr + 'T12:00:00');
+    var day = d.getDay();
+    var diff = day === 0 ? 6 : day - 1;
+    var monday = new Date(d);
+    monday.setDate(monday.getDate() - diff);
+    return monday.toISOString().split('T')[0];
+  }
+
+  var periods = {};
+  rcJobs.forEach(function(j) {
+    var mon = getPayPeriodMonday(j.date);
+    if (!periods[mon]) periods[mon] = [];
+    periods[mon].push(j);
+  });
+
+  var sortedKeys = Object.keys(periods).sort(function(a, b) { return b.localeCompare(a); });
+
+  var totalRev = 0;
+  var totalCleans = rcJobs.length;
+  var uniqueProps = {};
+  rcJobs.forEach(function(j) {
+    totalRev += (j.rate || 0);
+    uniqueProps[j.property_name] = true;
+  });
+
+  document.getElementById('totalRevenue').textContent = '$' + totalRev.toLocaleString();
+  document.getElementById('totalCleans').textContent = totalCleans + ' completed cleans';
+  document.getElementById('totalPeriods').textContent = sortedKeys.length;
+  document.getElementById('totalProps').textContent = Object.keys(uniqueProps).length;
+  document.getElementById('avgPeriod').textContent = '$' + (sortedKeys.length ? Math.round(totalRev / sortedKeys.length).toLocaleString() : 0);
+
+  var container = document.getElementById('periods');
+  container.innerHTML = '';
+
+  sortedKeys.forEach(function(mon) {
+    var jobs = periods[mon];
+    var sunday = new Date(mon + 'T12:00:00');
+    sunday.setDate(sunday.getDate() + 6);
+
+    var invoiceDay = new Date(sunday);
+    invoiceDay.setDate(invoiceDay.getDate() + 1);
+
+    var periodTotal = jobs.reduce(function(s, j) { return s + (j.rate || 0); }, 0);
+    var allPaid = jobs.every(function(j) { return !!j.owner_paid_at; });
+    var jobIds = jobs.map(function(j) { return j.id; });
+
+    var monDate = new Date(mon + 'T12:00:00');
+    var opts = { month: 'short', day: 'numeric' };
+    var monFmt = monDate.toLocaleDateString('en-US', opts);
+    var sunFmt = sunday.toLocaleDateString('en-US', opts);
+    var invFmt = invoiceDay.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+
+    var rows = '';
+    jobs.sort(function(a, b) { return a.date.localeCompare(b.date); });
+    jobs.forEach(function(j) {
+      var jd = new Date(j.date + 'T12:00:00');
+      var dayFmt = jd.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+      var shortName = (j.property_name || '').replace(/^VT,\s*\w+[\s-]+/, '').replace(/\s*\(.*\)/, '');
+      rows += '<tr><td>' + dayFmt + '</td><td class="property">' + shortName + '</td><td class="cleaner">' + (j.cleaner_name || '—').split("'s Company")[0] + '</td><td class="rate">$' + (j.rate || 0) + '</td></tr>';
+    });
+
+    var jobIdsJson = JSON.stringify(jobIds).replace(/"/g, '&quot;');
+    var paidBtn = '';
+    if (allPaid) {
+      paidBtn = '<button class="btn-paid btn-mark-unpaid" onclick="markPeriodUnpaid(' + JSON.stringify(jobIds) + ', this)">✓ Paid — Click to Undo</button>';
+    } else {
+      paidBtn = '<button class="btn-paid btn-mark-paid" onclick="markPeriodPaid(' + JSON.stringify(jobIds) + ', this)">Mark Period Paid</button>';
+    }
+
+    var div = document.createElement('div');
+    div.className = 'period';
+    div.innerHTML = '<div class="period-header" onclick="var body=this.parentElement.querySelector(\'.period-body\');body.style.display=body.style.display===\'none\'?\'block\':\'none\'">' +
+      '<div><div class="period-title">Pay Period <span class="toggle"></span></div><div class="period-sub">' + monFmt + '–' + sunFmt + ' · Invoice: ' + invFmt + '</div></div>' +
+      '<div style="display:flex;align-items:center;gap:12px;"><span class="period-amount">$' + periodTotal.toLocaleString() + '</span><span class="period-badge ' + (allPaid ? 'badge-paid' : 'badge-unpaid') + '">' + (allPaid ? 'Paid' : 'Unpaid') + '</span></div>' +
+      '</div>' +
+      '<div class="period-body">' +
+      '<table><tr><th>Date</th><th>Property</th><th>Cleaner</th><th style="text-align:right">Rate</th></tr>' + rows + '</table>' +
+      '<div class="period-footer"><span class="total">Period Total $' + periodTotal.toLocaleString() + '</span><span style="display:flex;align-items:center;gap:12px;">' + paidBtn + '<span class="meta">' + jobs.length + ' cleans · Invoice: ' + invFmt + '</span></span></div>' +
+      '</div>';
+
+    container.appendChild(div);
+  });
+})();
+</script>
+
+</body>
+</html>
